@@ -268,6 +268,8 @@ RUN mkdir -p /build/package/openxwa-linux-x86_64/licenses \
         /build/package/openxwa-linux-x86_64/licenses/ISPC-Texture-Compressor.txt \
     && cp /src/aeron/third_party/bcdec/LICENSE \
         /build/package/openxwa-linux-x86_64/licenses/bcdec.txt \
+    && cp /src/aeron/third_party/oidn-weights/LICENSE.Apache-2.0.txt \
+        /build/package/openxwa-linux-x86_64/licenses/Open-Image-Denoise.txt \
     && cp /src/aeron/third_party/imgui/LICENSE.txt \
         /build/package/openxwa-linux-x86_64/licenses/Dear-ImGui.txt \
     && cp -L /opt/xwa-linux/lib/libSDL3.so.0 \
@@ -309,6 +311,8 @@ RUN test -f /build/package/openxwa-linux-x86_64/shaders/hyperspace_streak.vert.s
     && test -f /build/package/openxwa-linux-x86_64/shaders/hyperspace_tunnel.vert.spv \
     && test -f /build/package/openxwa-linux-x86_64/shaders/hyperspace_tunnel.frag.spv \
     && test -f /build/package/openxwa-linux-x86_64/resources/aeron/scene3d_defaults.yaml \
+    && test -f /build/package/openxwa-linux-x86_64/resources/aeron/networks/rtlightmap_hdr.tza \
+    && test -f /build/package/openxwa-linux-x86_64/resources/aeron/networks/texture_restore.tza \
     && test -f /build/package/openxwa-linux-x86_64/resources/remaster/config.yaml \
     && test -f /build/package/openxwa-linux-x86_64/resources/assets/fonts/menu.fnt \
     && test -f /build/package/openxwa-linux-x86_64/resources/assets/fonts/menu.ktx2 \
@@ -406,8 +410,9 @@ RUN mkdir -p /build/tools-input \
 # Builds aeron_gltf_cook and opt2gltf for the tools package and its Blender
 # add-on. They link zstd's static library (aeron/tools/gltf_cook/
 # CMakeLists.txt), while the game links the shared one. They still load SDL,
-# which aeron's libraries call, so the package puts SDL next to them. Debug
-# builds make no tools package, so they build nothing here.
+# which aeron's libraries call, so the package puts SDL next to them. The
+# cooker's BC6H encoder uses the ISPC kernel. Debug builds make no tools
+# package, so they build nothing here.
 FROM build-base AS cooker-build
 
 ARG XWA_BUILD_TYPE=Release
@@ -416,6 +421,7 @@ COPY --from=sdl-build /opt/xwa-linux /opt/xwa-linux
 COPY --from=zstd-build /opt/xwa-linux /opt/xwa-linux
 COPY --from=zstd-build /deps/zstd/LICENSE /build/artifacts/zstd.txt
 COPY --from=shader-tools /opt/xwa-tools /opt/xwa-tools
+COPY --from=ispc-kernel /opt/ispc-kernel /opt/ispc-kernel
 COPY aeron /src/aeron
 
 ENV LD_LIBRARY_PATH=/opt/xwa-tools/lib:/opt/xwa-linux/lib
@@ -426,6 +432,7 @@ RUN if [ "${XWA_BUILD_TYPE}" != Release ]; then exit 0; fi \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_PREFIX_PATH=/opt/xwa-linux \
         -DAERON_SHADERCROSS_EXECUTABLE=/opt/xwa-tools/bin/shadercross \
+        -DAERON_ISPC_KERNEL_DIR=/opt/ispc-kernel \
         -DAERON_BUILD_TOOLS=ON \
         -DAERON_ENABLE_VIDEO=OFF \
         -DAERON_GLTF_COOK_STANDALONE=ON \

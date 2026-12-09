@@ -116,6 +116,46 @@ static void xwa_window_probes(void*) {
 						  "ceiling's probe light whichever way they face. Off: only when they face\n"
 						  "the light.");
 
+	ImGui::SeparatorText("Cockpit light");
+	XwaFlightCockpitLightParams light;
+	XwaRemasterFlight_GetCockpitLight(&light);
+	bool changed = XwaDebug_Checkbox("Cockpit light", &light.enabled);
+	ImGui::SetItemTooltip("The light that the screens and lamps of cockpits and gunner seats cast\n"
+						  "around them, if the import baked it.");
+	changed |= ImGui::SliderFloat("Brightness", &light.brightness, 0.0f,
+								  AERON_SCENE_EMISSIVE_LIGHT_MAX_STRENGTH, "%.2f");
+	ImGui::SetItemTooltip("1 is physically correct for the screens and lamps as they are drawn.");
+	changed |= ImGui::SliderFloat("Sky occlusion", &light.sky_occlusion, 0.0f, 1.0f, "%.2f");
+	ImGui::SetItemTooltip("How much the cockpit's walls hide the light from outside: the sky, its\n"
+						  "reflections and the ambient light. 1 hides all the light that the walls block.");
+	if (changed) {
+		XwaRemasterFlight_SetCockpitLight(&light);
+	}
+	if (XwaDebug_ResetButton("Reset##cockpit_light")) {
+		XwaFlightCockpitLightParams defaults;
+		XwaRemasterFlight_GetCockpitLightDefault(&defaults);
+		XwaRemasterFlight_SetCockpitLight(&defaults);
+	}
+	AeronSceneEmissiveLightStats stats;
+	XwaRemasterFlight_GetCockpitLightStats(&stats);
+	static const char* const states[] = {
+		"no cockpit with a baked light",
+		"off (brightness 0)",
+		"the bake holds no light",
+		"failed (see the log)",
+		"on",
+	};
+	const char* state = !light.enabled                                 ? "off"
+						: (unsigned)stats.state < IM_ARRAYSIZE(states) ? states[stats.state]
+																	   : "?";
+	if (stats.emitter_count == 0 && stats.width == 0) {
+		ImGui::TextDisabled("%s", state);
+	} else {
+		ImGui::BulletText("%s: %u emitters, lightmap %u x %u, texels of %.2f cm, %.1f MiB", state,
+						  stats.emitter_count, stats.width, stats.height, (double)stats.texel_size * 100.0,
+						  (double)stats.bytes / (1024.0 * 1024.0));
+	}
+
 	ImGui::SeparatorText("Captured lighting");
 	XwaRemasterCapturedLightingInfo captured;
 	XwaRemasterCapturedLighting_Info(&captured);
@@ -337,9 +377,9 @@ static void xwa_window_ssao(void*) {
 	int quality = p.ssao_quality;
 	ImGui::RadioButton("Off", &quality, 0);
 	ImGui::SameLine();
-	ImGui::RadioButton("Low (8 taps)", &quality, 1);
+	ImGui::RadioButton("Low", &quality, 1);
 	ImGui::SameLine();
-	ImGui::RadioButton("High (16 taps, blurred)", &quality, 2);
+	ImGui::RadioButton("High", &quality, 2);
 	if (quality != p.ssao_quality) {
 		p.ssao_quality = quality;
 		changed = true;
@@ -356,26 +396,29 @@ static void xwa_window_ssao(void*) {
 
 	changed |= ImGui::SliderFloat("Intensity", &p.ssao_intensity, 0.0f, 1.0f, "%.2f");
 	changed |= xwa_slider_view_metres("Radius", &p.ssao_radius_view, 0.02f, 100.0f);
-	changed |= xwa_slider_view_metres("Bias", &p.ssao_bias_view, 0.0f, 6.25f);
-	ImGui::SetItemTooltip("Keeps surfaces from shading themselves. Keep it near 1/20 of the radius.");
 	ImGui::BeginDisabled(gtao);
-	changed |= ImGui::SliderFloat("Power", &p.ssao_power, 0.25f, 4.0f, "%.2f");
+	changed |= xwa_slider_view_metres("Bias", &p.ssao_bias_view, 0.0f, 6.25f);
 	ImGui::EndDisabled();
-	ImGui::SetItemTooltip(gtao ? "Not used by GTAO." : "Raises the contrast.");
+	ImGui::SetItemTooltip(gtao ? "Not used by GTAO."
+							   : "Keeps surfaces from shading themselves. Keep it near 1/20 of the radius.");
+	changed |= ImGui::SliderFloat("Power", &p.ssao_power, 0.25f, 4.0f, "%.2f");
+	ImGui::SetItemTooltip("Raises the contrast.");
 	changed |= ImGui::SliderFloat("Direct light weight", &p.ssao_direct, 0.0f, 1.0f, "%.2f");
 	ImGui::SetItemTooltip("How much the AO also darkens the sun's direct light. 0 darkens only the\n"
 						  "ambient light, which is physically correct.");
 
 	ImGui::SeparatorText("Radius on screen");
 	changed |= ImGui::SliderFloat("Smallest", &p.ssao_min_screen_frac, 0.0f, 0.05f, "%.4f");
-	ImGui::SetItemTooltip("As a share of half the screen's width. Raise it until the grid on far\n"
-						  "hulls disappears. 0 turns it off.");
-	changed |= ImGui::SliderFloat("Largest", &p.ssao_max_screen_frac, 0.0f, 0.25f, "%.4f");
-	ImGui::SetItemTooltip("Lower it until the separate copies of the shadows on near surfaces\n"
-						  "merge. 0 turns it off.");
+	ImGui::SetItemTooltip("Raises the radius on far surfaces, as a share of half the screen's width.\n"
+						  "0 turns it off.");
+	changed |= ImGui::SliderFloat("Largest", &p.ssao_max_screen_frac, 0.0f, 1.0f, "%.4f");
+	ImGui::SetItemTooltip("Caps the radius on near surfaces, as a share of half the screen's width.\n"
+						  "0 turns it off.");
+	ImGui::BeginDisabled(gtao);
 	changed |= ImGui::SliderFloat("Jitter", &p.ssao_sample_jitter, 0.0f, 1.0f, "%.2f");
-	ImGui::SetItemTooltip("Changes the radius from pixel to pixel, which turns the separate copies\n"
-						  "into noise that the blur smooths. Too much adds grain.");
+	ImGui::EndDisabled();
+	ImGui::SetItemTooltip(gtao ? "Not used by GTAO."
+							   : "Varies the radius from pixel to pixel. Too much adds grain.");
 
 	if (XwaDebug_ResetButton()) {
 		XwaRemasterFlight_GetSsaoDefault(&p);

@@ -9,6 +9,7 @@
 
 #include "cJSON.h"
 #include "import.h"
+#include "opt.h"
 #include "util.h"
 #include "xwau_game_tables.h"
 #include "xwau_names.h"
@@ -17,6 +18,9 @@
 #define IMPORT_KEY_CAP 256
 /* How the messages of the effect library builder start. */
 #define IMPORT_LIBRARY_TAG "[aeron_gltf_cook] library"
+
+typedef struct ImportReuse ImportReuse;
+typedef struct ImportRestored ImportRestored;
 
 /* One import. */
 typedef struct ImportContext {
@@ -30,6 +34,16 @@ typedef struct ImportContext {
 	XwauNames names;
 	/* Stock values. The writers only write values that differ from them. */
 	XwauStockValues stock_values;
+	ImportReuse* reuse; /* reuse.c */
+	/* Holds the restored 8-bit textures for the models phase
+	   (restore_textures.c). NULL when there are none. */
+	ImportRestored* restored;
+	/* Hold the weights files of the networks that the options use (cnn.h).
+	   The import reads them at the start. NULL when the option is off. */
+	char* restore_weights;
+	size_t restore_weights_size;
+	char* denoiser_weights;
+	size_t denoiser_weights_size;
 } ImportContext;
 
 /* Whether the import was cancelled. */
@@ -116,6 +130,84 @@ bool ImportAuthoring_Save(const ImportAuthoring* authoring);
  * the swap, lock and backup files of editors. */
 bool ImportAuthoring_Ignored(const char* name);
 
+/* ---- Reusing the previous import (reuse.c) ------------------------------ */
+
+/* A hash of a step's inputs. */
+typedef struct ImportHash {
+	uint64_t low, high;
+} ImportHash;
+
+typedef struct ImportHasher ImportHasher;
+
+/* Returns NULL when out of memory. */
+ImportHasher* ImportHasher_Create(void);
+void ImportHasher_Add(ImportHasher* hasher, const void* bytes, size_t size);
+/* Adds `text` with its terminating zero, so that two texts in a row can't
+ * hash like one. */
+void ImportHasher_AddText(ImportHasher* hasher, const char* text);
+/* Adds the size and contents of `path`, or a size of -1 if the file doesn't
+ * exist. Returns false on a read error. */
+bool ImportHasher_AddFile(ImportHasher* hasher, const char* path);
+/* Returns the hash, and frees the hasher. */
+ImportHash ImportHasher_Finish(ImportHasher* hasher);
+
+/* Adds to `hasher` the files that give the installation's name and
+ * version, such as mod-version-XWAU-XWAU.txt (import.c). Returns false if
+ * the installation has none of them, or on a read error. */
+bool Import_HashVersion(const char* source, ImportHasher* hasher);
+
+/* Reads the import_hashes.json of the previous imports: the one in
+ * XwaModImportOptions.previous, and the one in `kept`, the folder that holds
+ * the mod that this import replaces in its own folder (or NULL). Returns
+ * false when out of memory. */
+bool ImportReuse_Open(ImportContext* ctx, const char* kept);
+void ImportReuse_Close(ImportContext* ctx);
+
+/* Returns whether a previous import made `step`, which means the step will
+ * probably be reused. Used to estimate the phases' costs. */
+bool ImportReuse_Has(ImportContext* ctx, const char* step);
+
+/* If a previous import made `step` from inputs with hash `hash`, and the
+ * files it made haven't changed since, copies or moves these files into the
+ * mod and returns true. With `tracked`, the installation files that the step
+ * read last time are hashed again and combined with `hash` first. Can be
+ * called from several threads at once. */
+bool ImportReuse_Take(ImportContext* ctx, const char* step, ImportHash hash, bool tracked);
+
+/* Records that `step` made `files` (paths in the mod) from inputs with hash
+ * `hash`. When `inputs` isn't NULL, it is the list from
+ * ImportReuse_StopTracking: the hash of these files is combined with `hash`,
+ * and the function takes ownership of the list. Can be called from several
+ * threads at once. */
+void ImportReuse_Record(ImportContext* ctx, const char* step, ImportHash hash, const char* const* files,
+						size_t count, cJSON* inputs);
+
+/* Keeps the record of `step` from the previous import when another step
+ * reused its files, such as the cockpit light of a model that the models
+ * step reused. The record gets the files' new size and time. Does nothing
+ * if no previous import has the step. */
+void ImportReuse_Keep(ImportContext* ctx, const char* step);
+
+/* Writes this import's steps to <mod>/import_hashes.json. */
+bool ImportReuse_Save(ImportContext* ctx);
+
+/* Starts listing the files and folders that Xwau_FindFile and Xwau_FindDir
+ * look up in the installation, for a step that doesn't know its inputs in
+ * advance. */
+void ImportReuse_TrackInputs(ImportContext* ctx);
+/* Stops listing them, and returns the list for ImportReuse_Record, or NULL
+ * when the step also looked up files outside the installation. */
+cJSON* ImportReuse_StopTracking(ImportContext* ctx);
+
+/* Returns the mod's files with their size and modification time, to pass
+ * to ImportReuse_NewFiles after a step. Returns NULL when out of memory. */
+cJSON* ImportReuse_ListMod(ImportContext* ctx);
+/* Sets `*names` to the files that are new since `before`. The caller frees
+ * them with FreeList. Returns false if a file in `before` changed: the step
+ * then changed a file made by an earlier step, and reusing the step would
+ * put back the old version of that file. */
+bool ImportReuse_NewFiles(ImportContext* ctx, const cJSON* before, char*** names, size_t* count);
+
 /* ---- The phases --------------------------------------------------------- */
 
 /* A model to import. */
@@ -127,7 +219,7 @@ typedef struct ImportModel {
 	bool cooked;
 	ImportAuthoringState state;
 	cJSON* files; /* the files that the worker placed in the authoring folder */
-	char* gltf;   /* the .gltf that the material check reads */
+	char* glb;    /* is the path of the cooked model in the mod, once cooked */
 	char* failed; /* why it failed, or NULL */
 	double seconds;
 } ImportModel;
@@ -138,17 +230,58 @@ typedef struct ImportModel {
 bool ImportModels_List(ImportContext* ctx, ImportModel** models, size_t* count);
 void ImportModels_Free(ImportModel* models, size_t count);
 
-/* Converts and cooks the models on the workers. Returns false when the
+/* Names the models step in import_hashes.json. The step covers the models
+ * with their restored textures and cockpit light. */
+#define MODELS_STEP "models"
+
+/* Hashes everything that the models are made from:
+ * - the version numbers of the code that makes them (MODEL_CONVERSION_VERSION,
+ *   GLTF_COOK_VERSION, TEXTURE_RESTORE_VERSION, and the versions of the
+ *   cockpit light and the effect libraries);
+ * - the installation's version files;
+ * - the options that change the models;
+ * - the weights of the networks that they use (the texture restoration and
+ *   the cockpit light's denoiser);
+ * - the name, size and modification time of each OPT.
+ * Returns false when the models can't be reused: with an authoring folder,
+ * or when the installation has no version files. */
+bool ImportModels_Hash(ImportContext* ctx, const ImportModel* models, size_t count, ImportHash* out);
+
+/* Reuses the GLBs of the previous import if its models step has the hash
+ * `hash`. The GLBs already have their restored textures and cockpit light.
+ * Marks the models as cooked and keeps the records of their light steps.
+ * Returns whether it reused them. */
+bool ImportModels_Reuse(ImportContext* ctx, ImportModel* models, size_t count, ImportHash hash);
+
+/* Restores the 8-bit textures of the models that the models phase converts
+ * (restore_textures.c), and sets `*out` to the results. Sets the phase's
+ * total to these models. Returns false when the import has to stop, such as
+ * when the GPU can't run the network. */
+bool ImportTextures_Run(ImportContext* ctx, const ImportModel* models, size_t count,
+						const ImportAuthoring* authoring, ImportRestored** out);
+/* Replaces the colors of an 8-bit texture that OptGltf_DecodeTexture just
+ * decoded with the restored colors in `context`, an ImportRestored
+ * (OptGltfRestore). Several threads can call it at the same time. */
+bool ImportTextures_Restore(void* context, const opt_texture_t* t, uint8_t* rgba);
+/* Deletes the results of ImportTextures_Run. */
+void ImportTextures_Free(ImportRestored* restored);
+
+/* Converts and cooks the models on the workers. When ctx->restored is set,
+ * the 8-bit textures get their restored colors. Returns false when the
  * import has to stop. */
 bool ImportModels_Run(ImportContext* ctx, ImportModel* models, size_t count,
 					  const ImportAuthoring* authoring);
 
-/* Makes the effect libraries that the models' .gltf files `gltfs` name in
- * memory, and builds them into folder `out`, on worker threads. Sets the
- * phase's total to the libraries and `checks` more items. Failures are
- * reported. */
-void ImportEffects_Build(ImportContext* ctx, const char* const* gltfs, size_t count, const char* out,
+/* Makes in memory the effect libraries that the cooked models `glbs` name,
+ * and builds them into the folder `out` on worker threads. Sets the phase's
+ * total to the number of libraries plus `checks`. Reports failures. */
+void ImportEffects_Build(ImportContext* ctx, const char* const* glbs, size_t count, const char* out,
 						 size_t checks);
+
+/* Bakes the emissive light of the cooked models whose root asks for it
+ * (emissive_light.c). Sets the phase's total to these models. Returns false
+ * if the light of a model couldn't be baked. */
+bool ImportEmissiveLight_Run(ImportContext* ctx, const ImportModel* models, size_t count);
 
 /* Copies the videos, sounds, movies and fonts that the mod's files name. */
 void ImportCopies_Run(ImportContext* ctx);

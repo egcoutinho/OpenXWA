@@ -4,6 +4,7 @@
 #include "aeron/log.h"
 
 #ifdef XWA_MODERN
+#include "xwa_runtime/collision/turret_lof.h"
 #include "xwa_runtime/models/model_source.h"
 #include "xwa_runtime/models/model_swaps.h"
 #include "xwa_runtime/models/opt_synth.h"
@@ -2002,6 +2003,7 @@ int OptModel_FreeHandle(uint16_t modelHandle) {
 
 #ifdef XWA_MODERN
 	XwaSnapshot_NoteOptFree((uint16_t)(handle | 0x8000u));
+	XwaTurretLof_NoteModelFreed();
 #endif
 	Memory_FreeHandle(0, handle);
 	return 1;

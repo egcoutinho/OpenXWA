@@ -15,9 +15,14 @@
  * The import stops at the first failure. The importer writes a mod.yaml with
  * the mod format version (xwa_app/mod_format.h) and `complete: false` at the
  * start, and sets `complete: true` when every phase has run. The game doesn't
- * use a mod that isn't complete. The importer only clears a folder that
+ * use a mod that isn't complete. The importer only replaces a folder that
  * isn't empty when its mod.yaml comes from the importer and `replace` is
  * set. The work files go in <mod>/.import/, which is deleted at the end.
+ *
+ * The slow steps reuse the previous import's files when their inputs
+ * haven't changed (reuse.c). The previous import is either `previous` or the
+ * mod that the import replaces in its own folder. That mod is moved to
+ * <mod>/.import/previous until the import completes.
  *
  * With an authoring folder ("Keep authoring files"), the glTF models and the
  * effect library sources are kept there for editing, and the mod is cooked
@@ -42,7 +47,10 @@ typedef struct XwaModImportOptions {
 	const char* name;        /* the mod's name, for mod.yaml */
 	const char* authoring;   /* the authoring folder, or NULL */
 	const char* resources;   /* OpenXWA's resource folder, which holds assets/fonts */
-	bool replace;            /* clear a mod folder that the importer made */
+	bool replace;            /* replace a mod folder that the importer made */
+	const char* previous;    /* an earlier import of the mod in another folder, or NULL */
+	bool bake_cockpit_light; /* bake the light from cockpit screens and lamps (slow) */
+	bool restore_textures;   /* restore the colors of the models' 8-bit textures on the GPU */
 	int jobs;                /* models converted at once; 0: half the CPU cores */
 	int zstd_level;          /* of the models' textures; 0: the cook's default */
 	const char* const* only; /* only import these models (lower-case keys) */
@@ -55,8 +63,10 @@ typedef struct XwaModImportOptions {
 
 typedef enum XwaModImportPhase {
 	XWA_MOD_IMPORT_PREPARE,
+	XWA_MOD_IMPORT_TEXTURES,
 	XWA_MOD_IMPORT_MODELS,
 	XWA_MOD_IMPORT_EFFECTS,
+	XWA_MOD_IMPORT_EMISSIVE_LIGHT,
 	XWA_MOD_IMPORT_CRAFT,
 	XWA_MOD_IMPORT_MISSIONS,
 	XWA_MOD_IMPORT_SKYBOXES,
@@ -93,8 +103,10 @@ typedef struct XwaModImportProgress {
 	/* How long each phase should take, in ms, estimated before the models
 	   phase starts. It doesn't change after that. */
 	volatile int phase_cost[XWA_MOD_IMPORT_PHASE_COUNT];
-	int phase_ms[XWA_MOD_IMPORT_PHASE_COUNT]; /* how long each phase took */
-	char** failed;                            /* what failed, one line each */
+	volatile int phase_ms[XWA_MOD_IMPORT_PHASE_COUNT]; /* how long each finished phase took */
+	/* The last value of XwaModImport_Overall. Only that call uses it. */
+	int overall_shown;
+	char** failed; /* what failed, one line each */
 	size_t failed_count;
 	char** error_lines; /* the first error lines of the log, in order */
 	size_t error_line_count;
@@ -145,14 +157,15 @@ void XwaModImport_ProgressFree(XwaModImportProgress* progress);
  * result. */
 XwaModImportResult XwaModImport_Run(const XwaModImportOptions* options, XwaModImportProgress* progress);
 
-/* The overall progress, from 0 to 1000: the estimated cost of the phases
- * done so far, divided by the estimated cost of every phase. */
-int XwaModImport_Overall(XwaModImportProgress* progress);
+/* The overall progress, from 0 to 1000: the time since the import started,
+ * divided by that time plus the estimated time left. It never goes back.
+ * Call it from one thread only. */
+int XwaModImport_Overall(XwaModImportProgress* progress, uint64_t elapsed_us);
 
 /* The estimated time left, in microseconds, from the time since the import
- * started and the overall progress. The rates of the phase costs are only
- * used for their ratios, so the estimate also works on slower or faster
- * computers. Returns -1 when it is too early for an estimate. */
+ * started. It starts from the estimated cost of each phase, and corrects them
+ * with how fast the phases run on this computer. Returns -1 when it is too
+ * early for an estimate. */
 long long XwaModImport_Remaining(XwaModImportProgress* progress, uint64_t elapsed_us);
 
 /* The phase's name for a progress line, such as "Converting models". */

@@ -1,5 +1,6 @@
 #include "xwa/flight/ai/ai_internal.h"
 #ifdef XWA_MODERN
+#include "xwa_runtime/ai/turret_search.h"
 #include "xwa_runtime/models/ai_attack.h"
 #include "xwa_runtime/models/mission_settings.h"
 #include "xwa_runtime/models/stats_profiles.h"
@@ -2095,6 +2096,12 @@ char paifight_gunneroffenseorder(void) {
 				g_collisionSegmentStartWorldY = originY;
 				g_collisionSegmentStartWorldX = originX;
 				g_collisionSegmentStartWorldZ = originZ;
+#ifdef XWA_MODERN
+				if (!g_paiContext.aiSelfModelFiresFromFloatHardpoints) {
+					XwaTurretSearch_NoteSweepOrigin(
+						&g_modelDefs[currentCraft->modelDefIndex].weaponHardpoints[state.laserSlot]);
+				}
+#endif
 				currentCraft->warheadData[state.laserSlot].count = 0;
 
 				if (strcmp(g_planTable[g_paiContext.aiController->currentPlanId].name,
@@ -2453,6 +2460,9 @@ static __inline void paifight_SetGunnerSelfDefenseSearchOrigin(unsigned int lase
 		g_collisionSegmentStartWorldX = g_paifightSearchOriginX;
 		g_collisionSegmentStartWorldY = g_paifightSearchOriginY;
 		g_collisionSegmentStartWorldZ = g_paifightSearchOriginZ;
+#ifdef XWA_MODERN
+		XwaTurretSearch_NoteSweepOrigin(&g_modelDefs[g_curCraft->modelDefIndex].weaponHardpoints[laserSlot]);
+#endif
 	}
 }
 
@@ -2466,7 +2476,11 @@ static __inline int paifight_HasClearTurretSelfDefenseShotYXZ(uint16_t targetObj
 	g_collisionProbeWorldY = worldlocy;
 	g_collisionProbeWorldZ = worldlocz;
 	g_collisionStagedModelProbe = 1;
+#ifdef XWA_MODERN
+	if (XwaTurretSearch_CheckSweep()) {
+#else
 	if (collide_CheckSweptModelCollision((uint16_t)g_paiContext.aiObjIdx, (uint16_t)g_paiContext.aiObjIdx)) {
+#endif
 		g_collisionStagedModelProbe = 0;
 		return 0;
 	}
@@ -2484,7 +2498,11 @@ static __inline int paifight_HasClearTurretSelfDefenseShotXYZ(uint16_t targetObj
 	g_collisionProbeWorldX = worldlocx;
 	g_collisionProbeWorldZ = worldlocz;
 	g_collisionStagedModelProbe = 1;
+#ifdef XWA_MODERN
+	if (XwaTurretSearch_CheckSweep()) {
+#else
 	if (collide_CheckSweptModelCollision((uint16_t)g_paiContext.aiObjIdx, (uint16_t)g_paiContext.aiObjIdx)) {
+#endif
 		g_collisionStagedModelProbe = 0;
 		return 0;
 	}
@@ -2502,7 +2520,11 @@ static __inline int paifight_HasClearTurretSelfDefenseShotZXY(uint16_t targetObj
 	g_collisionProbeWorldY = worldlocy;
 	g_collisionProbeWorldZ = worldlocz;
 	g_collisionStagedModelProbe = 1;
+#ifdef XWA_MODERN
+	if (XwaTurretSearch_CheckSweep()) {
+#else
 	if (collide_CheckSweptModelCollision((uint16_t)g_paiContext.aiObjIdx, (uint16_t)g_paiContext.aiObjIdx)) {
+#endif
 		g_collisionStagedModelProbe = 0;
 		return 0;
 	}
@@ -3367,6 +3389,12 @@ char paifight_gunnerselfdefenseorder(void) {
 				}
 #endif
 
+#ifdef XWA_MODERN
+				if (XwaTurretSearch_FindSelfDefenseTargets(weaponType, &bestLargeObjIdx, &bestLargeRange,
+														   &bestOtherObjIdx, &bestOtherRange)) {
+					goto selfDefenseScanDone;
+				}
+#endif
 				for (candidateObjIdx = (uint16_t)g_activeRegionObjectSlotStart;
 					 candidateObjIdx < (uint32_t)g_activeRegionCraftObjectSlotEnd; ++candidateObjIdx) {
 					CraftData* candidateCraft;
@@ -3424,6 +3452,9 @@ char paifight_gunnerselfdefenseorder(void) {
 					}
 				}
 
+#ifdef XWA_MODERN
+			selfDefenseScanDone:
+#endif
 				if (bestOtherObjIdx == 0xffffu && bestLargeObjIdx == 0xffffu) {
 					craft = g_curCraft;
 					continue;
@@ -3560,6 +3591,12 @@ int16_t paifight_FindNearestGunnerTargetInCandidateSet(uint16_t target1Type, uin
 							  .maxBoundsExtent;
 	}
 
+#ifdef XWA_MODERN
+	if (XwaTurretSearch_FindGunnerTarget(target1Type, target1, target1OrTarget2, target2Type, target2,
+										 candidateSetIdx, &bestObjIdx, &bestRangeScore)) {
+		goto scansDone;
+	}
+#endif
 	objectIdx = (uint16_t)g_activeRegionObjectSlotStart;
 	while ((uint32_t)objectIdx < g_activeRegionCraftObjectSlotEnd) {
 		if (g_paifightGunnerTargetCandidateSet[2u * objectIdx + (uint32_t)candidateSetIdx] != 0) {
@@ -3699,6 +3736,9 @@ int16_t paifight_FindNearestGunnerTargetInCandidateSet(uint16_t target1Type, uin
 		++objectIdx;
 	}
 
+#ifdef XWA_MODERN
+scansDone:
+#endif
 	if (!g_paiContext.aiSelfModelFiresFromFloatHardpoints &&
 		bestRangeScore > g_paiContext.aiTargetSearchRangeLimit) {
 		bestObjIdx = 0xffffu;
@@ -3863,3 +3903,17 @@ char paifight_CanCountMagPulseAsRocket(uint16_t sourceObjIdx, ObjectTypeId warhe
 
 	return 1;
 }
+
+#ifdef XWA_MODERN
+int paifight_ModernHasClearSelfDefenseShotYXZ(uint16_t targetObjIdx) {
+	return paifight_HasClearTurretSelfDefenseShotYXZ(targetObjIdx);
+}
+
+int paifight_ModernHasClearSelfDefenseShotZXY(uint16_t targetObjIdx) {
+	return paifight_HasClearTurretSelfDefenseShotZXY(targetObjIdx);
+}
+
+int paifight_ModernIsCraftAttackingSelf(uint16_t candidateObjIdx, CraftData* candidateCraft) {
+	return paifight_IsCraftAttackingSelf(candidateObjIdx, candidateCraft);
+}
+#endif

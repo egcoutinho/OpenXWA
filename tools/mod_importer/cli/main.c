@@ -5,8 +5,10 @@
  *
  * Usage:
  *   xwa_mod_import --source DIR --mod DIR [--game DIR] [--name TEXT]
- *                  [--authoring DIR] [--replace] [--details]
- *                  [--jobs N] [--zstd-level N] [--only KEY]...
+ *                  [--authoring DIR] [--replace] [--previous DIR]
+ *                  [--details] [--skip-cockpit-light]
+ *                  [--skip-texture-restore] [--jobs N] [--zstd-level N]
+ *                  [--only KEY]...
  *
  *   --source DIR     the installation
  *   --mod DIR        the mod folder. If it isn't empty, it must hold a mod
@@ -17,9 +19,21 @@
  *   --authoring DIR  keep the glTF models and the effect library sources in
  *                    DIR, and cook the mod from them. Entries edited there
  *                    since the last import are kept
- *   --replace        replace the mod in the mod folder
+ *   --replace        replace the mod in the mod folder. The slow steps
+ *                    reuse its files when their inputs haven't changed
+ *   --previous DIR   an earlier import of the mod in another folder. The
+ *                    slow steps reuse its files when their inputs haven't
+ *                    changed. The Mods tab does this when it imports a mod
+ *                    that is in use into a staging folder
  *   --details        also log the details of the work, such as a line for
  *                    each converted model
+ *   --skip-cockpit-light
+ *                    don't bake the light from the screens and lamps in
+ *                    cockpits and gunner seats. This is the slowest part of
+ *                    the import
+ *   --skip-texture-restore
+ *                    keep the original colors of the models' 8-bit
+ *                    textures, with their banding and dithering
  *   --jobs N         models converted at once (default: half the CPU cores)
  *   --zstd-level N   zstd level of the models' textures, 1 to 22 (default 9)
  *   --only KEY       only import this model, named by its OPT name in lower
@@ -48,8 +62,10 @@
 
 static int usage(void) {
 	fprintf(stderr, "usage: xwa_mod_import --source DIR --mod DIR [--game DIR] [--name TEXT]\n"
-					"                      [--authoring DIR] [--replace] [--details]\n"
-					"                      [--jobs N] [--zstd-level N] [--only KEY]...\n");
+					"                      [--authoring DIR] [--replace] [--previous DIR]\n"
+					"                      [--details] [--skip-cockpit-light]\n"
+					"                      [--skip-texture-restore] [--jobs N] [--zstd-level N]\n"
+					"                      [--only KEY]...\n");
 	return 2;
 }
 
@@ -108,7 +124,7 @@ static bool parse_int(const char* text, int low, int high, int* out) {
 }
 
 int main(int argc, char** argv) {
-	XwaModImportOptions options = { .echo = echo };
+	XwaModImportOptions options = { .bake_cockpit_light = true, .restore_textures = true, .echo = echo };
 	/* The import's SDL lines then go to its log (import.h). */
 	Aeron_LogInstallOutput();
 	char game[4096], resources[4096], name[256];
@@ -127,6 +143,14 @@ int main(int argc, char** argv) {
 			ToolLog_SetDetails(1);
 			continue;
 		}
+		if (strcmp(arg, "--skip-cockpit-light") == 0) {
+			options.bake_cockpit_light = false;
+			continue;
+		}
+		if (strcmp(arg, "--skip-texture-restore") == 0) {
+			options.restore_textures = false;
+			continue;
+		}
 		if (!value) {
 			fprintf(stderr, "xwa_mod_import: %s needs a value\n", arg);
 			return usage();
@@ -142,6 +166,8 @@ int main(int argc, char** argv) {
 			options.name = value;
 		else if (strcmp(arg, "--authoring") == 0)
 			options.authoring = value;
+		else if (strcmp(arg, "--previous") == 0)
+			options.previous = value;
 		else if (strcmp(arg, "--jobs") == 0 && parse_int(value, 1, 256, &options.jobs))
 			continue;
 		else if (strcmp(arg, "--zstd-level") == 0 && parse_int(value, 1, 22, &options.zstd_level))

@@ -14,13 +14,17 @@
 #include "aeron/time.h"
 #include "bake_xwau.h"
 #include "bake_xwau_flight.h"
+#include "cnn.h"
 #include "effect_library.h"
+#include "emissive_light.h"
 #include "env_bake.h"
 #include "envmap.h"
 #include "flipbooks.h"
 #include "import_internal.h"
 #include "material_checks.h"
+#include "model_conversion.h"
 #include "stock_tables.h"
+#include "texture_restore.h"
 #include "xwa_app/mod_format.h"
 #include "xwau_awards.h"
 #include "xwau_config.h"
@@ -39,14 +43,18 @@
 #include "xwau_text.h"
 
 #define MOD_YAML_HEADER "# Made by the OpenXWA mod importer."
+/* Name of the flight art step in import_hashes.json (reuse.c). */
+#define FLIGHT_ART_STEP "flight art"
 
 /* How long the phases take, in ms, for each unit of work. They were measured
- * on the TFTC-R and XWAU2025 imports. Only the ratios between them change the
- * progress bar, so they also work on other computers. The import log shows
- * each phase's estimate next to its time. */
+ * on the TFTC-R and XWAU2025 imports. During an import, time_left_ms adjusts
+ * them to the computer's speed. The import log shows each phase's estimate
+ * next to its time. */
 enum {
+	COST_TEXTURES_MS = 63,   /* texture restoration, per MB of the OPTs to convert */
 	COST_MODEL_MS = 113,     /* models phase, per model */
 	COST_EFFECTS_MS = 36,    /* effects phase, per model */
+	COST_LIGHT_MS = 13500,   /* emissive light phase, per cockpit or gunner seat */
 	COST_SKYBOX_MS = 3050,   /* per line of the skybox list (one sky or overlay) */
 	COST_MENU_ART_MS = 41,   /* per MB of the .dat files of Frontres */
 	COST_FLIGHT_ART_MS = 25, /* per MB of the .dat files of Resdata, flipbooks included */
@@ -56,15 +64,20 @@ enum {
 	COST_COPIES_MS = 1500,   /* the whole phase */
 };
 
-/* XwaModImport_Remaining gives no estimate before 2% of the import, or
-   before 10 seconds. */
-#define REMAINING_MIN_FRACTION 0.02
+/* XwaModImport_Remaining gives no estimate before 10 seconds. */
 #define REMAINING_MIN_US 10000000u
+
+/* A phase's time left comes from its own speed once it is 5% done and has
+   run for 10 seconds. */
+#define OWN_SPEED_MIN_WEIGHT 50
+#define OWN_SPEED_MIN_MS 10000.0
 
 static const char* const kPhaseNames[XWA_MOD_IMPORT_PHASE_COUNT] = {
 	[XWA_MOD_IMPORT_PREPARE] = "Preparing",
+	[XWA_MOD_IMPORT_TEXTURES] = "Restoring 8-bit textures",
 	[XWA_MOD_IMPORT_MODELS] = "Converting models",
 	[XWA_MOD_IMPORT_EFFECTS] = "Converting effects",
+	[XWA_MOD_IMPORT_EMISSIVE_LIGHT] = "Baking cockpit light",
 	[XWA_MOD_IMPORT_CRAFT] = "Importing craft settings",
 	[XWA_MOD_IMPORT_MISSIONS] = "Importing missions",
 	[XWA_MOD_IMPORT_SKYBOXES] = "Converting skyboxes",
@@ -79,34 +92,76 @@ const char* XwaModImport_PhaseName(XwaModImportPhase phase) {
 	return phase >= 0 && phase < XWA_MOD_IMPORT_PHASE_COUNT ? kPhaseNames[phase] : "";
 }
 
-/* Returns the overall progress, from 0 to 1. */
-static double overall_fraction(XwaModImportProgress* progress) {
-	if (Aeron_AtomicLoad(&progress->finished))
-		return 1.0;
-	const int phase = Aeron_AtomicLoad(&progress->phase);
-	long long total = 0, done = 0;
-	for (int i = 0; i < XWA_MOD_IMPORT_PHASE_COUNT; ++i) {
-		const long long cost = Aeron_AtomicLoad(&progress->phase_cost[i]);
-		total += cost;
-		if (i < phase)
-			done += cost;
-		else if (i == phase)
-			done += cost * Aeron_AtomicLoad(&progress->weight) / 1000;
-	}
-	/* The costs are 0 until the models phase starts. */
-	return total > 0 ? (double)done / (double)total : 0.0;
+/* Returns whether `phase` runs on the GPU. The CPU's speed doesn't predict
+ * how long these phases take. */
+static bool gpu_phase(int phase) {
+	return phase == XWA_MOD_IMPORT_TEXTURES || phase == XWA_MOD_IMPORT_EMISSIVE_LIGHT;
 }
 
-int XwaModImport_Overall(XwaModImportProgress* progress) {
-	return (int)(overall_fraction(progress) * 1000.0);
+/* Returns the estimated time left, in ms, from the time since the import
+ * started, or -1 before the costs are set. The costs of the phases still to
+ * come are scaled by how fast the phases so far ran compared to their costs.
+ * That scale leaves out the phases that run on the GPU. Once the current
+ * phase is far enough along, it uses its own speed. */
+static double time_left_ms(XwaModImportProgress* progress, double elapsed_ms) {
+	const int phase = Aeron_AtomicLoad(&progress->phase);
+	double spent = elapsed_ms, measured = 0.0, estimated = 0.0;
+	bool costs = false;
+	for (int i = 0; i < XWA_MOD_IMPORT_PHASE_COUNT; ++i)
+		costs |= Aeron_AtomicLoad(&progress->phase_cost[i]) > 0;
+	/* The costs stay 0 until estimate_costs sets them, just before the first
+	   slow phase. */
+	if (!costs)
+		return -1.0;
+	for (int i = 0; i < phase; ++i) {
+		const int ms = Aeron_AtomicLoad(&progress->phase_ms[i]);
+		const int cost = Aeron_AtomicLoad(&progress->phase_cost[i]);
+		spent -= ms;
+		if (!gpu_phase(i) && cost > 0) {
+			measured += ms;
+			estimated += cost;
+		}
+	}
+	/* `spent` is the time in the current phase. */
+	spent = spent > 0.0 ? spent : 0.0;
+	const int weight = Aeron_AtomicLoad(&progress->weight);
+	const double cost = Aeron_AtomicLoad(&progress->phase_cost[phase]);
+	const double fraction = weight / 1000.0;
+	const bool own_speed = weight >= OWN_SPEED_MIN_WEIGHT && spent >= OWN_SPEED_MIN_MS;
+	if (own_speed && !gpu_phase(phase) && cost > 0.0) {
+		measured += spent;
+		estimated += cost * fraction;
+	}
+	/* Before any phase is measured, the costs are taken as they are. */
+	const double scale = estimated > 0.0 ? measured / estimated : 1.0;
+	double left = own_speed ? spent * (1.0 - fraction) / fraction : cost * (1.0 - fraction) * scale;
+	for (int i = phase + 1; i < XWA_MOD_IMPORT_PHASE_COUNT; ++i)
+		left += Aeron_AtomicLoad(&progress->phase_cost[i]) * scale;
+	return left;
+}
+
+int XwaModImport_Overall(XwaModImportProgress* progress, uint64_t elapsed_us) {
+	if (Aeron_AtomicLoad(&progress->finished))
+		return 1000;
+	const double elapsed_ms = elapsed_us / 1000.0;
+	const double left = time_left_ms(progress, elapsed_ms);
+	int overall =
+		left >= 0.0 && elapsed_ms + left > 0.0 ? (int)(1000.0 * elapsed_ms / (elapsed_ms + left)) : 0;
+	/* When the estimate grows, the bar waits instead of going back. */
+	if (overall < progress->overall_shown)
+		overall = progress->overall_shown;
+	progress->overall_shown = overall;
+	return overall;
 }
 
 long long XwaModImport_Remaining(XwaModImportProgress* progress, uint64_t elapsed_us) {
-	const double fraction = overall_fraction(progress);
+	if (Aeron_AtomicLoad(&progress->finished))
+		return 0;
 	/* Early on, a few seconds of work give a poor estimate. */
-	if (fraction < REMAINING_MIN_FRACTION || elapsed_us < REMAINING_MIN_US)
+	if (elapsed_us < REMAINING_MIN_US)
 		return -1;
-	return (long long)((double)elapsed_us * (1.0 - fraction) / fraction);
+	const double left = time_left_ms(progress, elapsed_us / 1000.0);
+	return left >= 0.0 ? (long long)(left * 1000.0) : -1;
 }
 
 /* ---- Shared helpers ----------------------------------------------------- */
@@ -120,7 +175,7 @@ bool Import_ShouldStop(ImportContext* ctx) {
 static void end_phase(ImportContext* ctx) {
 	const int phase = Aeron_AtomicLoad(&ctx->progress->phase);
 	const uint64_t now = Aeron_NowUs();
-	ctx->progress->phase_ms[phase] += (int)((now - ctx->phase_start) / 1000);
+	Aeron_AtomicAdd(&ctx->progress->phase_ms[phase], (int)((now - ctx->phase_start) / 1000));
 	ctx->phase_start = now;
 }
 
@@ -274,6 +329,23 @@ static bool read_tftc_release_name(const char* dir, char* out, size_t cap) {
 	return true;
 }
 
+bool Import_HashVersion(const char* source, ImportHasher* hasher) {
+	/* XwaModImport_Detect reads the name and the version from these
+	   files. */
+	static const char* const files[] = { "Modname.txt", "Mod-version-TFTC-TFTC.txt", "TFTCVersion.txt",
+										 "mod-version-XWAU-XWAU.txt", "XWAUVersion.txt" };
+	bool found = false;
+	for (size_t i = 0; i < sizeof files / sizeof files[0]; ++i) {
+		char path[IMPORT_PATH_CAP];
+		const uint8_t has = Import_FindNoCase(source, files[i], false, path, sizeof path);
+		ImportHasher_Add(hasher, &has, 1);
+		if (has && !ImportHasher_AddFile(hasher, path))
+			return false;
+		found |= has;
+	}
+	return found;
+}
+
 bool XwaModImport_Detect(const char* source, XwaModImportInstall* info, char* error, size_t error_cap) {
 	char path[IMPORT_PATH_CAP];
 	memset(info, 0, sizeof *info);
@@ -369,6 +441,15 @@ static bool inside(const char* path, const char* dir) {
 	return strncmp(path, dir, length) == 0 && (path[length] == '\0' || path[length] == '/');
 }
 
+/* Finds the weights file `name` of a network. Looks in the importer's
+ * resources/aeron/networks/ folder first, then beside the program
+ * (cnn_network_path), where a build folder has it. */
+static bool network_path(const XwaModImportOptions* options, const char* name, char* out, size_t cap) {
+	return (options->resources && PathFormat(out, cap, "%s/aeron/networks/%s", options->resources, name) &&
+			IsFile(out)) ||
+		   cnn_network_path(name, out, cap);
+}
+
 XwaModImportCheck XwaModImport_Check(const XwaModImportOptions* options, char* error, size_t error_cap) {
 	XwaModImportInstall install;
 	char path[IMPORT_PATH_CAP], detect[256];
@@ -393,6 +474,16 @@ XwaModImportCheck XwaModImport_Check(const XwaModImportOptions* options, char* e
 			error, error_cap,
 			"The importer's resources/remaster/effects/effects.yaml file is missing. Reinstall OpenXWA.");
 		return XWA_MOD_IMPORT_CHECK_INVALID;
+	}
+	const char* const networks[] = { options->restore_textures ? TEXTURE_RESTORE_WEIGHTS : NULL,
+									 options->bake_cockpit_light ? AERON_EMISSIVE_LIGHT_DENOISER : NULL };
+	for (size_t i = 0; i < sizeof networks / sizeof *networks; ++i) {
+		if (networks[i] && !network_path(options, networks[i], path, sizeof path)) {
+			snprintf(error, error_cap,
+					 "The importer's resources/aeron/networks/%s file is missing. Reinstall OpenXWA.",
+					 networks[i]);
+			return XWA_MOD_IMPORT_CHECK_INVALID;
+		}
 	}
 	if (!options->mod || !options->mod[0]) {
 		snprintf(error, error_cap, "Choose a mod folder.");
@@ -479,14 +570,55 @@ static bool write_mod_yaml(ImportContext* ctx, bool complete) {
 	return fclose(f) == 0;
 }
 
-/* Deletes what the mod folder holds. */
-static bool clear_folder(const char* dir) {
+/* Returns whether `name` is in `names`, a NULL-terminated list. */
+static bool is_listed(const char* name, const char* const* names) {
+	while (*names && strcmp(*names, name) != 0)
+		++names;
+	return *names != NULL;
+}
+
+/* Deletes everything in `dir` except the entries named in `keep`, a
+ * NULL-terminated list. */
+static bool clear_folder(const char* dir, const char* const* keep) {
 	size_t count = 0;
 	char** names = ListDir(dir, false, &count);
 	bool ok = true;
 	for (size_t i = 0; i < count; ++i) {
 		char path[IMPORT_PATH_CAP];
-		ok = PathFormat(path, sizeof path, "%s/%s", dir, names[i]) && RemoveTree(path) && ok;
+		if (!is_listed(names[i], keep))
+			ok = PathFormat(path, sizeof path, "%s/%s", dir, names[i]) && RemoveTree(path) && ok;
+	}
+	FreeList(names, count);
+	return ok;
+}
+
+/* What an import that doesn't finish leaves in <work>: the mod that it
+ * replaced, for the next import to reuse. */
+static const char* const kKeptWork[] = { "previous", NULL };
+
+/* Moves the files of the mod being replaced into <work>/previous, so that
+ * the import can reuse them. They are deleted when the import completes.
+ * mod.yaml stays in place, so the folder is still seen as an imported mod if
+ * the import stops. If an earlier import stopped after moving its old mod
+ * there, that old mod is kept, and the earlier import's own files are
+ * deleted instead. Writes the folder's path to `previous`. */
+static bool keep_old_mod(ImportContext* ctx, char* previous, size_t cap) {
+	static const char* const stay[] = { ".import", "mod.yaml", NULL };
+	const char* mod = ctx->options->mod;
+	if (!PathFormat(previous, cap, "%s/previous", ctx->work))
+		return false;
+	if (IsDir(previous))
+		return clear_folder(mod, stay) && clear_folder(ctx->work, kKeptWork);
+	if (!RemoveTree(ctx->work) || !MakeDirs(previous))
+		return false;
+	size_t count = 0;
+	char** names = ListDir(mod, false, &count);
+	bool ok = true;
+	for (size_t i = 0; ok && i < count; ++i) {
+		char from[IMPORT_PATH_CAP], to[IMPORT_PATH_CAP];
+		if (!is_listed(names[i], stay))
+			ok = PathFormat(from, sizeof from, "%s/%s", mod, names[i]) &&
+				 PathFormat(to, sizeof to, "%s/%s", previous, names[i]) && Import_Rename(from, to);
 	}
 	FreeList(names, count);
 	return ok;
@@ -500,10 +632,16 @@ static bool prepare(ImportContext* ctx) {
 		Import_Failed(ctx, "%s", error);
 		return false;
 	}
-	if (folder_state(options->mod) == FOLDER_IMPORTED) {
-		ToolLog_Write(TOOL_LOG_INFO, "Deleting the mod in %s", options->mod);
-		if (!clear_folder(options->mod)) {
-			Import_Failed(ctx, "The old mod in %s can't be deleted.", options->mod);
+	if (!PathFormat(ctx->work, sizeof ctx->work, "%s/.import", options->mod)) {
+		Import_Failed(ctx, "The mod folder's path is too long.");
+		return false;
+	}
+	char previous[IMPORT_PATH_CAP];
+	const bool replace = folder_state(options->mod) == FOLDER_IMPORTED;
+	if (replace) {
+		ToolLog_Write(TOOL_LOG_INFO, "Replacing the mod in %s", options->mod);
+		if (!keep_old_mod(ctx, previous, sizeof previous)) {
+			Import_Failed(ctx, "The old mod in %s can't be replaced.", options->mod);
 			return false;
 		}
 	}
@@ -514,9 +652,12 @@ static bool prepare(ImportContext* ctx) {
 	if (!PathFormat(path, sizeof path, "%s/import.log", options->mod) ||
 		!ImportLog_SetFile(ctx->progress, path))
 		ToolLog_Write(TOOL_LOG_WARNING, "Can't write %s", path);
-	if (!PathFormat(ctx->work, sizeof ctx->work, "%s/.import", options->mod) || !RemoveTree(ctx->work) ||
-		!MakeDirs(ctx->work)) {
+	if ((!replace && !RemoveTree(ctx->work)) || !MakeDirs(ctx->work)) {
 		Import_Failed(ctx, "The folder %s can't be created.", ctx->work);
+		return false;
+	}
+	if (!ImportReuse_Open(ctx, replace ? previous : NULL)) {
+		Import_Failed(ctx, "The computer ran out of memory.");
 		return false;
 	}
 	ToolLog_Write(TOOL_LOG_INFO, "Importing %s into %s", options->source, options->mod);
@@ -580,8 +721,6 @@ static void place_libraries(ImportContext* ctx, ImportAuthoring* authoring) {
 	ImportAuthoring_Save(authoring);
 }
 
-/* Builds the effect libraries from the models' .gltf files, then checks the
- * materials of every cooked model against them. */
 /* Builds the libraries from their sources in the authoring folder, after
  * writing there the ones that the imported models name. */
 static void build_sources(ImportContext* ctx, ImportAuthoring* authoring, const char* out, size_t cooked) {
@@ -627,10 +766,10 @@ static void build_sources(ImportContext* ctx, ImportAuthoring* authoring, const 
 
 /* Builds the effect libraries, then checks the materials of every cooked
  * model against them. Without an authoring folder, the libraries are made
- * in memory from the models' .gltf files and built straight into the mod. */
+ * in memory from the cooked models and built directly into the mod. */
 static void effects(ImportContext* ctx, ImportModel* models, size_t count, ImportAuthoring* authoring) {
 	const XwaModImportOptions* options = ctx->options;
-	char out[IMPORT_PATH_CAP], path[IMPORT_PATH_CAP];
+	char out[IMPORT_PATH_CAP];
 	if (!PathFormat(out, sizeof out, "%s/flight/effects", options->mod) || !MakeDirs(out)) {
 		Import_Failed(ctx, "The folder %s can't be created.", out);
 		return;
@@ -644,8 +783,8 @@ static void effects(ImportContext* ctx, ImportModel* models, size_t count, Impor
 		const char** inputs = calloc(count + 1, sizeof *inputs);
 		size_t input_count = 0;
 		for (size_t i = 0; inputs && i < count; ++i)
-			if (models[i].gltf)
-				inputs[input_count++] = models[i].gltf;
+			if (models[i].glb)
+				inputs[input_count++] = models[i].glb;
 		if (inputs)
 			ImportEffects_Build(ctx, inputs, input_count, out, cooked);
 		else
@@ -659,9 +798,8 @@ static void effects(ImportContext* ctx, ImportModel* models, size_t count, Impor
 		ImportModel* model = &models[i];
 		if (!model->cooked)
 			continue;
-		if (!aeron_gltf_cook_check_materials(model->gltf, out, NULL)) {
-			if (PathFormat(path, sizeof path, "%s/flight/models/%s.glb", options->mod, model->key))
-				remove(path);
+		if (!aeron_gltf_cook_check_materials(model->glb, out, NULL)) {
+			remove(model->glb);
 			model->cooked = false;
 			Import_Failed(ctx, "The model %s uses materials that the effect libraries don't have.",
 						  model->key);
@@ -787,25 +925,56 @@ static long long dat_bytes(const char* dir, bool recursive) {
 	return bytes;
 }
 
-/* Sets the estimated cost of each phase, from the number of models, the
- * skybox list, and the size of the art files. See the COST_ rates. */
-static void estimate_costs(ImportContext* ctx, size_t model_count, bool skyboxes) {
+/* Writes to `out` the step name of skybox list line `line`: "sky/" and the
+ * line's last field, the texture folder. */
+static bool sky_step(const char* line, size_t length, char* out, size_t cap) {
+	size_t start = length;
+	while (start && line[start - 1] != '\t')
+		--start;
+	return start && PathFormat(out, cap, "sky/%.*s", (int)(length - start), line + start);
+}
+
+/* Sets the estimated cost of each phase, from the models, the skybox list,
+ * and the size of the art files. See the COST_ rates. The skies, the
+ * overlays and the flight art that the previous import made cost nothing,
+ * as they will probably be reused. The models cost nothing when they were
+ * `reused`. Otherwise the estimate counts every cockpit light as baked
+ * again, because a light is reused only when its model comes out the same,
+ * which isn't known in advance. */
+static void estimate_costs(ImportContext* ctx, const ImportModel* models, size_t model_count, bool skyboxes,
+						   bool reused) {
 	const char* source = ctx->options->source;
-	char path[IMPORT_PATH_CAP];
+	char path[IMPORT_PATH_CAP], step[IMPORT_PATH_CAP];
 	int skybox_lines = 0;
 	if (skyboxes && PathFormat(path, sizeof path, "%s/skybox_folders.txt", ctx->work)) {
 		size_t size = 0;
 		char* text = ReadWholeFile(path, &size);
-		skybox_lines = count_lines(text);
+		for (const char* line = text; line && *line;) {
+			const char* end = strchr(line, '\n');
+			const size_t length = end ? (size_t)(end - line) : strlen(line);
+			skybox_lines += !sky_step(line, length, step, sizeof step) || !ImportReuse_Has(ctx, step);
+			line = end ? end + 1 : NULL;
+		}
 		free(text);
 	}
 	const long long menu_mb =
 		Xwau_FindDir(source, "Frontres", path, sizeof path) ? dat_bytes(path, true) / 1000000 : 0;
 	const long long flight_mb =
-		Xwau_FindDir(source, "Resdata", path, sizeof path) ? dat_bytes(path, false) / 1000000 : 0;
+		Xwau_FindDir(source, "Resdata", path, sizeof path) && !ImportReuse_Has(ctx, FLIGHT_ART_STEP)
+			? dat_bytes(path, false) / 1000000
+			: 0;
+	long long opt_mb = 0;
+	for (size_t i = 0; !reused && ctx->options->restore_textures && i < model_count; ++i)
+		opt_mb += models[i].opt ? models[i].size : 0;
+	opt_mb /= 1000000;
+	long long lit_models = 0;
+	for (size_t i = 0; !reused && i < model_count; ++i)
+		lit_models += ModelConversion_GetsEmissiveLight(models[i].key);
 	const long long costs[XWA_MOD_IMPORT_PHASE_COUNT] = {
-		[XWA_MOD_IMPORT_MODELS] = (long long)model_count * COST_MODEL_MS,
+		[XWA_MOD_IMPORT_TEXTURES] = opt_mb * COST_TEXTURES_MS,
+		[XWA_MOD_IMPORT_MODELS] = reused ? 0 : (long long)model_count * COST_MODEL_MS,
 		[XWA_MOD_IMPORT_EFFECTS] = (long long)model_count * COST_EFFECTS_MS,
+		[XWA_MOD_IMPORT_EMISSIVE_LIGHT] = ctx->options->bake_cockpit_light ? lit_models * COST_LIGHT_MS : 0,
 		[XWA_MOD_IMPORT_CRAFT] = COST_CRAFT_MS,
 		[XWA_MOD_IMPORT_MISSIONS] = COST_MISSIONS_MS,
 		[XWA_MOD_IMPORT_SKYBOXES] = (long long)skybox_lines * COST_SKYBOX_MS,
@@ -829,6 +998,45 @@ static int sky_face_size(int source_size) {
 	return size;
 }
 
+/* Computes the hash of a sky or overlay's inputs: its six face files, its
+ * kind, its environment name and SKY_BAKE_VERSION. Returns false when the
+ * faces aren't found. */
+static bool sky_inputs(char* const fields[4], ImportHash* out) {
+	char paths[6][XWAU_CUBE_FACE_PATH_MAX];
+	ImportHasher* hasher = XwauCubeFaces_Find(fields[1], paths) ? ImportHasher_Create() : NULL;
+	if (!hasher)
+		return false;
+	const uint32_t numbers[] = { SKY_BAKE_VERSION, SKY_MAX_FACE_SIZE };
+	ImportHasher_Add(hasher, numbers, sizeof numbers);
+	ImportHasher_AddText(hasher, fields[0]);
+	ImportHasher_AddText(hasher, fields[2]);
+	bool ok = true;
+	for (int i = 0; ok && i < 6; ++i)
+		ok = ImportHasher_AddFile(hasher, paths[i]);
+	const ImportHash hash = ImportHasher_Finish(hasher);
+	if (ok)
+		*out = hash;
+	return ok;
+}
+
+/* Records the files of a sky or overlay converted into the mod's texture
+ * folder `folder`, for the next import to reuse. */
+static void record_sky(ImportContext* ctx, const char* step, ImportHash inputs, const char* folder,
+					   bool is_overlay) {
+	static const char* const sky_files[] = { "sky.ktx2", "diffuse.ktx2", "specular.ktx2" };
+	static const char* const overlay_files[] = { "overlay.ktx2" };
+	const char* const* names = is_overlay ? overlay_files : sky_files;
+	const size_t count = is_overlay ? 1 : 3;
+	char rel[3][IMPORT_PATH_CAP];
+	const char* files[3];
+	for (size_t i = 0; i < count; ++i) {
+		if (!PathFormat(rel[i], sizeof rel[i], "%s/%s", folder, names[i]))
+			return;
+		files[i] = rel[i];
+	}
+	ImportReuse_Record(ctx, step, inputs, files, count, NULL);
+}
+
 /* Converts each sky and overlay folder of the skybox list. Each line is
  * "sky" or "overlay", the source folder, the environment name ("-" for an
  * overlay) and the texture folder in the mod folder, separated by tabs. */
@@ -837,7 +1045,7 @@ static void bake_skyboxes(ImportContext* ctx) {
 	size_t size = 0;
 	char* text =
 		PathFormat(path, sizeof path, "%s/skybox_folders.txt", ctx->work) ? ReadWholeFile(path, &size) : NULL;
-	int baked = 0;
+	int baked = 0, reused = 0;
 	Aeron_AtomicStore(&ctx->progress->total, count_lines(text));
 	const int jobs = ctx->cores < ENVMAP_MAX_JOBS ? ctx->cores : ENVMAP_MAX_JOBS;
 	for (char* line = text; line && *line && !Import_ShouldStop(ctx);) {
@@ -859,6 +1067,16 @@ static void bake_skyboxes(ImportContext* ctx) {
 			PathFormat(overlay, sizeof overlay, "%s/overlay.ktx2", textures) && MakeDirs(textures)) {
 			const bool is_overlay = strcmp(fields[0], "overlay") == 0;
 			const char* folder = strrchr(fields[3], '/') ? strrchr(fields[3], '/') + 1 : fields[3];
+			char step[IMPORT_PATH_CAP];
+			ImportHash inputs;
+			const bool hashed =
+				PathFormat(step, sizeof step, "sky/%s", fields[3]) && sky_inputs(fields, &inputs);
+			if (hashed && ImportReuse_Take(ctx, step, inputs, false)) {
+				reused++;
+				Import_Advance(ctx, 1, -1);
+				line = end ? end + 1 : NULL;
+				continue;
+			}
 			/* The bake reads the XWAU faces in its own face layout. */
 			XwauCubeFaces faces;
 			char err[512];
@@ -882,9 +1100,11 @@ static void bake_skyboxes(ImportContext* ctx) {
 				bake.specular_out = specular;
 				bake.jobs = jobs;
 			}
-			if (read && (is_overlay ? EnvBake_Overlay(&bake) : EnvBake_Sky(&bake)) == ENV_BAKE_OK)
+			if (read && (is_overlay ? EnvBake_Overlay(&bake) : EnvBake_Sky(&bake)) == ENV_BAKE_OK) {
 				baked++;
-			else
+				if (hashed)
+					record_sky(ctx, step, inputs, fields[3], is_overlay);
+			} else
 				Import_Failed(ctx,
 							  is_overlay ? "The overlay %s couldn't be converted."
 										 : "The skybox %s couldn't be converted.",
@@ -897,7 +1117,12 @@ static void bake_skyboxes(ImportContext* ctx) {
 		line = end ? end + 1 : NULL;
 	}
 	free(text);
-	ToolLog_Write(TOOL_LOG_INFO, "Converted %d skybox and overlay folders", baked);
+	if (reused)
+		ToolLog_Write(TOOL_LOG_INFO,
+					  "Converted %d skybox and overlay folders, and reused %d from the previous import",
+					  baked, reused);
+	else
+		ToolLog_Write(TOOL_LOG_INFO, "Converted %d skybox and overlay folders", baked);
 }
 
 /* Sets how far the menu art or flight art phase is. */
@@ -929,6 +1154,35 @@ static void bake_frontend(ImportContext* ctx) {
 		Import_Failed(ctx, "The menu art couldn't be converted.");
 }
 
+/* Computes the hash of the flight art's inputs outside the installation:
+ * the stock effects file and FLIGHT_ART_BAKE_VERSION. reuse.c adds the
+ * installation files that the flight art reads (ImportReuse_TrackInputs). */
+static bool flight_inputs(const char* stock_effects, ImportHash* out) {
+	ImportHasher* hasher = ImportHasher_Create();
+	if (!hasher)
+		return false;
+	const uint32_t version = FLIGHT_ART_BAKE_VERSION;
+	ImportHasher_Add(hasher, &version, sizeof version);
+	const bool ok = ImportHasher_AddFile(hasher, stock_effects);
+	const ImportHash hash = ImportHasher_Finish(hasher);
+	if (ok)
+		*out = hash;
+	return ok;
+}
+
+/* Records the files that the flight art made, which are the mod's files
+ * that are new since `before`. */
+static void record_flight(ImportContext* ctx, ImportHash inputs_hash, const cJSON* before, cJSON* inputs) {
+	char** files = NULL;
+	size_t count = 0;
+	if (!before || !inputs || !ImportReuse_NewFiles(ctx, before, &files, &count)) {
+		cJSON_Delete(inputs);
+		return;
+	}
+	ImportReuse_Record(ctx, FLIGHT_ART_STEP, inputs_hash, (const char* const*)files, count, inputs);
+	FreeList(files, count);
+}
+
 static void bake_flight(ImportContext* ctx) {
 	char stock_effects[IMPORT_PATH_CAP];
 	int* animated = NULL;
@@ -939,6 +1193,16 @@ static void bake_flight(ImportContext* ctx) {
 		Import_Failed(ctx, "The stock effects file %s can't be read.", stock_effects);
 		return;
 	}
+	ImportHash inputs_hash;
+	const bool hashed = flight_inputs(stock_effects, &inputs_hash);
+	if (hashed && ImportReuse_Take(ctx, FLIGHT_ART_STEP, inputs_hash, true)) {
+		free(animated);
+		ToolLog_Write(TOOL_LOG_INFO, "Flight art: reused from the previous import");
+		return;
+	}
+	cJSON* before = hashed ? ImportReuse_ListMod(ctx) : NULL;
+	if (before)
+		ImportReuse_TrackInputs(ctx);
 	BakeSpriteOptions sprites = { .out_root = ctx->options->mod,
 								  .write_ktx2 = true,
 								  .zstd = true,
@@ -957,6 +1221,7 @@ static void bake_flight(ImportContext* ctx) {
 	BakeSprites_BeginQueue(ctx->cores);
 	const int baked = BakeXwau_RunFlight(&options, &stats);
 	stats.failures += BakeSprites_EndQueue();
+	cJSON* inputs = before ? ImportReuse_StopTracking(ctx) : NULL;
 	free(animated);
 	int ok = baked && stats.failures == 0;
 	char effects[IMPORT_PATH_CAP];
@@ -966,6 +1231,11 @@ static void bake_flight(ImportContext* ctx) {
 									   stats.flipbook_group_count)))
 		ok = 0;
 	free(stats.flipbook_groups);
+	if (ok)
+		record_flight(ctx, inputs_hash, before, inputs);
+	else
+		cJSON_Delete(inputs);
+	cJSON_Delete(before);
 	ToolLog_Write(TOOL_LOG_INFO,
 				  "Flight art: %d atlases with %d images, %d flat flipbooks, %d mission art folders, %d "
 				  "flight font tiers, %d failures",
@@ -985,11 +1255,12 @@ static void summary(ImportContext* ctx, XwaModImportResult result, uint64_t star
 				  seconds % 60, Aeron_AtomicLoad(&progress->failures), Aeron_AtomicLoad(&progress->warnings));
 	for (int i = 0; i < XWA_MOD_IMPORT_PHASE_COUNT; ++i) {
 		const int cost = Aeron_AtomicLoad(&progress->phase_cost[i]);
-		if (progress->phase_ms[i] && cost)
-			ToolLog_Write(TOOL_LOG_INFO, "  %s: %.1f s (estimated %.1f s)", kPhaseNames[i],
-						  progress->phase_ms[i] / 1000.0, cost / 1000.0);
-		else if (progress->phase_ms[i])
-			ToolLog_Write(TOOL_LOG_INFO, "  %s: %.1f s", kPhaseNames[i], progress->phase_ms[i] / 1000.0);
+		const int ms = Aeron_AtomicLoad(&progress->phase_ms[i]);
+		if (ms && cost)
+			ToolLog_Write(TOOL_LOG_INFO, "  %s: %.1f s (estimated %.1f s)", kPhaseNames[i], ms / 1000.0,
+						  cost / 1000.0);
+		else if (ms)
+			ToolLog_Write(TOOL_LOG_INFO, "  %s: %.1f s", kPhaseNames[i], ms / 1000.0);
 	}
 	if (progress->failed_count)
 		ToolLog_Write(TOOL_LOG_INFO, "Failed:");
@@ -997,12 +1268,50 @@ static void summary(ImportContext* ctx, XwaModImportResult result, uint64_t star
 		ToolLog_Write(TOOL_LOG_INFO, "  %s", progress->failed[i]);
 }
 
+/* Reads the weights files of the networks that the options use. */
+static bool read_networks(ImportContext* ctx) {
+	const XwaModImportOptions* options = ctx->options;
+	struct {
+		bool used;
+		const char* name;
+		char** bytes;
+		size_t* size;
+	} const networks[] = {
+		{ options->restore_textures, TEXTURE_RESTORE_WEIGHTS, &ctx->restore_weights,
+		  &ctx->restore_weights_size },
+		{ options->bake_cockpit_light, AERON_EMISSIVE_LIGHT_DENOISER, &ctx->denoiser_weights,
+		  &ctx->denoiser_weights_size },
+	};
+	char path[IMPORT_PATH_CAP];
+	for (size_t i = 0; i < sizeof networks / sizeof *networks; ++i) {
+		if (!networks[i].used)
+			continue;
+		if (!network_path(options, networks[i].name, path, sizeof path) ||
+			!(*networks[i].bytes = ReadWholeFile(path, networks[i].size))) {
+			Import_Failed(ctx, "The network weights file %s can't be read. Reinstall OpenXWA.",
+						  networks[i].name);
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Returns whether every model was converted and passed the material
+ * check. */
+static bool all_cooked(const ImportModel* models, size_t count) {
+	for (size_t i = 0; i < count; ++i)
+		if (!models[i].cooked)
+			return false;
+	return true;
+}
+
 /* Runs the phases, and returns how the import ended. */
 static XwaModImportResult run_phases(ImportContext* ctx, ImportAuthoring* authoring) {
 	const XwaModImportOptions* options = ctx->options;
 	ImportModel* models = NULL;
 	size_t count = 0;
-	if (!prepare(ctx) || (options->authoring && !ImportAuthoring_Load(authoring, options->authoring)) ||
+	if (!prepare(ctx) || !read_networks(ctx) ||
+		(options->authoring && !ImportAuthoring_Load(authoring, options->authoring)) ||
 		!ImportModels_List(ctx, &models, &count))
 		return XWA_MOD_IMPORT_STOPPED;
 	SetReportProgram("xwau");
@@ -1011,10 +1320,42 @@ static XwaModImportResult run_phases(ImportContext* ctx, ImportAuthoring* author
 		ImportModels_Free(models, count);
 		return XWA_MOD_IMPORT_STOPPED;
 	}
-	estimate_costs(ctx, count, skyboxes);
+	ImportHash models_hash = { 0 };
+	const bool hashed = ImportModels_Hash(ctx, models, count, &models_hash);
+	const bool reused = hashed && ImportModels_Reuse(ctx, models, count, models_hash);
+	if (Import_ShouldStop(ctx)) {
+		ImportModels_Free(models, count);
+		return XWA_MOD_IMPORT_STOPPED;
+	}
+	estimate_costs(ctx, models, count, skyboxes, reused);
 
-	Import_BeginPhase(ctx, XWA_MOD_IMPORT_MODELS, (int)count);
-	const bool converted = ImportModels_Run(ctx, models, count, options->authoring ? authoring : NULL);
+	/* Lists the mod's files before the models phase, to find the files that
+	   the phase makes and record them for the next import. */
+	cJSON* before = hashed && !reused ? ImportReuse_ListMod(ctx) : NULL;
+	bool converted = true;
+	if (!reused && options->restore_textures) {
+		Import_BeginPhase(ctx, XWA_MOD_IMPORT_TEXTURES, 0);
+		if (!ImportTextures_Run(ctx, models, count, options->authoring ? authoring : NULL, &ctx->restored)) {
+			cJSON_Delete(before);
+			ImportModels_Free(models, count);
+			return XWA_MOD_IMPORT_STOPPED;
+		}
+	} else if (!reused) {
+		ToolLog_Write(TOOL_LOG_INFO, "Texture restoration is turned off, so it was skipped.");
+	}
+	if (!reused) {
+		Import_BeginPhase(ctx, XWA_MOD_IMPORT_MODELS, (int)count);
+		converted = ImportModels_Run(ctx, models, count, options->authoring ? authoring : NULL);
+		/* The models now have their restored colors, so the results can
+		   go. */
+		ImportTextures_Free(ctx->restored);
+		ctx->restored = NULL;
+	}
+	char** made = NULL;
+	size_t made_count = 0;
+	bool record = before && converted && all_cooked(models, count) &&
+				  ImportReuse_NewFiles(ctx, before, &made, &made_count);
+	cJSON_Delete(before);
 	for (size_t i = 0; i < count; ++i) {
 		if (models[i].failed)
 			Import_ListFailed(ctx, "The model %s couldn't be imported: %s.", models[i].key, models[i].failed);
@@ -1032,6 +1373,16 @@ static XwaModImportResult run_phases(ImportContext* ctx, ImportAuthoring* author
 		Import_BeginPhase(ctx, XWA_MOD_IMPORT_EFFECTS, 0);
 		effects(ctx, models, count, options->authoring ? authoring : NULL);
 	}
+	if (!reused && converted && !Import_ShouldStop(ctx) && options->bake_cockpit_light) {
+		Import_BeginPhase(ctx, XWA_MOD_IMPORT_EMISSIVE_LIGHT, 0);
+		record = ImportEmissiveLight_Run(ctx, models, count) && record;
+	} else if (!options->bake_cockpit_light && converted && !Import_ShouldStop(ctx)) {
+		ToolLog_Write(TOOL_LOG_INFO, "The cockpit light bake is turned off, so it was skipped.");
+	}
+	/* Record the models step only after the models have their light. */
+	if (record && !Import_ShouldStop(ctx) && all_cooked(models, count))
+		ImportReuse_Record(ctx, MODELS_STEP, models_hash, (const char* const*)made, made_count, NULL);
+	FreeList(made, made_count);
 	ImportModels_Free(models, count);
 	if (!converted)
 		return XWA_MOD_IMPORT_STOPPED;
@@ -1074,6 +1425,8 @@ static XwaModImportResult run_phases(ImportContext* ctx, ImportAuthoring* author
 	if (Import_ShouldStop(ctx))
 		return XWA_MOD_IMPORT_STOPPED;
 	Import_BeginPhase(ctx, XWA_MOD_IMPORT_FINISH, 0);
+	if (!ImportReuse_Save(ctx))
+		ToolLog_Write(TOOL_LOG_WARNING, "Can't write the list of files that the next import can reuse");
 	if (!write_mod_yaml(ctx, true)) {
 		Import_Failed(ctx, "%s/mod.yaml can't be written.", options->mod);
 		return XWA_MOD_IMPORT_STOPPED;
@@ -1107,10 +1460,16 @@ XwaModImportResult XwaModImport_Run(const XwaModImportOptions* options, XwaModIm
 		Import_Advance(&ctx, 0, 1000);
 	else if (result == XWA_MOD_IMPORT_STOPPED && Import_Cancelled(&ctx))
 		result = XWA_MOD_IMPORT_CANCELLED;
+	ImportReuse_Close(&ctx);
 	Xwau_SetFolderCache(false);
-	if (ctx.work[0] && !RemoveTree(ctx.work))
+	/* An import that doesn't finish keeps the mod that it replaced, for the
+	   next import to reuse. */
+	if (ctx.work[0] &&
+		!(result == XWA_MOD_IMPORT_OK ? RemoveTree(ctx.work) : clear_folder(ctx.work, kKeptWork)))
 		ToolLog_Write(TOOL_LOG_WARNING, "Can't delete %s", ctx.work);
 	ImportAuthoring_Free(&authoring);
+	free(ctx.restore_weights);
+	free(ctx.denoiser_weights);
 	XwauObjects_FreeRenames(&ctx.names);
 	end_phase(&ctx);
 	ReportUnsupportedSummary();

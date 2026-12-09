@@ -199,6 +199,34 @@ int XwaLaunchOptions_Parse(int argc, char** argv, XwaLaunchOptions* out, char* e
 			}
 			continue;
 		}
+		value = pass_through ? NULL : setup_option_value(argv[i], "--frame-times-out");
+		if (!pass_through && (value || strcmp(argv[i], "--frame-times-out") == 0)) {
+			if (!value) {
+				if (++i >= argc) {
+					return setup_error(error, error_size, "%s requires a path", "--frame-times-out");
+				}
+				value = argv[i];
+			}
+			if (!setup_copy_path(out->frame_times_out, sizeof out->frame_times_out, value,
+								 "--frame-times-out", error, error_size)) {
+				return 0;
+			}
+			continue;
+		}
+		value = pass_through ? NULL : setup_option_value(argv[i], "--state-hash-out");
+		if (!pass_through && (value || strcmp(argv[i], "--state-hash-out") == 0)) {
+			if (!value) {
+				if (++i >= argc) {
+					return setup_error(error, error_size, "%s requires a path", "--state-hash-out");
+				}
+				value = argv[i];
+			}
+			if (!setup_copy_path(out->state_hash_out, sizeof out->state_hash_out, value, "--state-hash-out",
+								 error, error_size)) {
+				return 0;
+			}
+			continue;
+		}
 		value = pass_through ? NULL : setup_option_value(argv[i], "--film-pause-at");
 		if (!pass_through && (value || strcmp(argv[i], "--film-pause-at") == 0)) {
 			char* end;
@@ -245,7 +273,8 @@ int XwaLaunchOptions_Parse(int argc, char** argv, XwaLaunchOptions* out, char* e
 			}
 			count = strtol(value, &end, 10);
 			if (!value[0] || *end || count < 1 || count > 100000) {
-				return setup_error(error, error_size, "%s requires a count of frames, 1 to 100000", "--film-frames");
+				return setup_error(error, error_size, "%s requires a count of frames, 1 to 100000",
+								   "--film-frames");
 			}
 			out->film_frames = (int)count;
 			continue;
@@ -370,8 +399,8 @@ int XwaLaunchOptions_Parse(int argc, char** argv, XwaLaunchOptions* out, char* e
 		}
 		value = pass_through ? NULL : setup_option_value(argv[i], "--stereo-hand-buttons");
 		if (!pass_through && (value || strcmp(argv[i], "--stereo-hand-buttons") == 0)) {
-			static const char usage[] =
-				"%s requires the buttons of the left hand, then of the right hand, such as trigger+squeeze,none";
+			static const char usage[] = "%s requires the buttons of the left hand, then of the right hand, "
+										"such as trigger+squeeze,none";
 			if (!value) {
 				if (++i >= argc) {
 					return setup_error(error, error_size, usage, "--stereo-hand-buttons");
@@ -418,6 +447,17 @@ int XwaLaunchOptions_Parse(int argc, char** argv, XwaLaunchOptions* out, char* e
 	}
 	if (out->record_audio[0] && out->film_pause_at >= 0) {
 		return setup_error(error, error_size, "%s can't be used with --film-pause-at", "--record-audio");
+	}
+	if (out->frame_times_out[0] && out->play_film[0]) {
+		return setup_error(error, error_size,
+						   "%s can't be used with --play-film; use --benchmark-out to time a film",
+						   "--frame-times-out");
+	}
+	if (out->state_hash_out[0] && !out->play_film[0]) {
+		return setup_error(error, error_size, "%s requires --play-film", "--state-hash-out");
+	}
+	if (out->state_hash_out[0] && out->film_pause_at >= 0) {
+		return setup_error(error, error_size, "%s can't be used with --film-pause-at", "--state-hash-out");
 	}
 	if (out->film_pause_at >= 0 && !out->play_film[0]) {
 		return setup_error(error, error_size, "%s requires --play-film", "--film-pause-at");
@@ -530,6 +570,12 @@ const char* XwaLaunchOptions_Help(void) {
 		   "                            to this CSV file of the user folder\n"
 		   "  --record-audio <file>     with --play-film: record the film's sound to this\n"
 		   "                            WAV file of the user folder\n"
+		   "  --frame-times-out <file>  write the times of each frame of your flights to\n"
+		   "                            this CSV file in the user folder\n"
+		   "  --state-hash-out <file>   with --play-film: write a hash of the game's state\n"
+		   "                            after each film step to this CSV file of the user\n"
+		   "                            folder, to check that two builds simulate the\n"
+		   "                            same way\n"
 		   "  --film-pause-at <ticks>   with --play-film: fast-forward to this film time,\n"
 		   "                            in 4 ms ticks, and freeze there\n"
 		   "  --film-capture <name>     with --film-pause-at: save the frozen frame to\n"

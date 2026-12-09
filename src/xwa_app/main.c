@@ -717,7 +717,9 @@ int main(int argc, char** argv) {
 	XwaModernFlightTiming_Configure(host_config.flight_simulation_step_ticks);
 	XwaFilmState_Configure(selected_mod);
 	XwaFilmBenchmark_Configure(launch.play_film, launch.benchmark_out, launch.record_audio,
-							   launch.film_pause_at, launch.film_capture, launch.film_frames, launch.film_benchmark);
+							   launch.film_pause_at, launch.film_capture, launch.film_frames,
+							   launch.film_benchmark, launch.state_hash_out);
+	XwaFilmBenchmark_RecordFlightFrames(launch.frame_times_out);
 	/* XwaRemaster_Init succeeded above, so the HD renderer is available. */
 	XwaModelSource_Configure(!host_config.force_opt_models);
 	XwaMovieTask_Configure(host_config.prefer_original_movies);
@@ -756,8 +758,9 @@ int main(int argc, char** argv) {
 		while (!Aeron_QuitRequested() && !XwaPort_ShouldQuit()) {
 			const uint64_t frame_start_us = Aeron_NowUs();
 			const int32_t delta_us = Aeron_BeginFrame();
-			/* The film benchmark times the parts of each frame. */
-			const int benchmark_frame = XwaFilmBenchmark_IsPlaying();
+			/* The film benchmark and --frame-times-out time the parts of each
+			   frame. */
+			const int benchmark_frame = XwaFilmBenchmark_TimesFrames();
 			const uint64_t begin_us = benchmark_frame ? Aeron_NowUs() - frame_start_us : 0;
 			/* The window's close button or Cmd+Q during an import or a delete
 			   of the Mods tab: the tab asks first, or quits when the delete
@@ -893,8 +896,9 @@ int main(int argc, char** argv) {
 			if ((Aeron_XrEnabled() && !Aeron_XrFocused() && !XwaPort_InNetworkSession()) != headset_paused) {
 				headset_paused = !headset_paused;
 				Aeron_AudioSetPaused(paused || options_paused || headset_paused || debug_paused);
-				Aeron_LogInfo("xwa", "%s", headset_paused ? "paused: the headset doesn't have the focus"
-														  : "resumed: the headset has the focus");
+				Aeron_LogInfo("xwa", "%s",
+							  headset_paused ? "paused: the headset doesn't have the focus"
+											 : "resumed: the headset has the focus");
 			}
 			/* A frozen film runs no film steps either (film_benchmark.h). */
 			const int film_frozen = XwaFilmBenchmark_IsFrozen();
@@ -946,8 +950,8 @@ int main(int argc, char** argv) {
 			   render, which can wait for models or for the headset. */
 			const int frozen_frame_ready = !XwaRemaster_FrameWaits();
 			if (frozen_frame_ready && XwaFilmBenchmark_CaptureDue()) {
-				XwaFilmBenchmark_CaptureDone(
-					XwaRemaster_CaptureFlightFrame(XwaFilmBenchmark_CaptureName(), XwaFilmBenchmark_CaptureWantsHdr()));
+				XwaFilmBenchmark_CaptureDone(XwaRemaster_CaptureFlightFrame(
+					XwaFilmBenchmark_CaptureName(), XwaFilmBenchmark_CaptureWantsHdr()));
 			}
 			if (frozen_frame_ready && XwaFilmBenchmark_MeasurementDue()) {
 				XwaFilmBenchmark_MeasurementDone(XwaRemaster_BenchmarkFlightFrames());
@@ -969,6 +973,7 @@ int main(int argc, char** argv) {
 	XwaAppUi_Shutdown(&app_ui);
 	XwaRemaster_Shutdown();
 	XwaPort_Shutdown();
+	XwaFilmBenchmark_Shutdown();
 	Aeron_Shutdown();
 
 	return exit_code;

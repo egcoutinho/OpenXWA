@@ -352,6 +352,8 @@ RUN mkdir -p /build/package/openxwa-windows-x86_64/licenses \
         /build/package/openxwa-windows-x86_64/licenses/ISPC-Texture-Compressor.txt \
     && cp /src/aeron/third_party/bcdec/LICENSE \
         /build/package/openxwa-windows-x86_64/licenses/bcdec.txt \
+    && cp /src/aeron/third_party/oidn-weights/LICENSE.Apache-2.0.txt \
+        /build/package/openxwa-windows-x86_64/licenses/Open-Image-Denoise.txt \
     && cp /src/aeron/third_party/imgui/LICENSE.txt \
         /build/package/openxwa-windows-x86_64/licenses/Dear-ImGui.txt \
     && cp /src/aeron/third_party/openxr/LICENSE-Apache-2.0.txt \
@@ -400,6 +402,8 @@ RUN test -f /build/package/openxwa-windows-x86_64/shaders/hyperspace_streak.vert
     && test -f /build/package/openxwa-windows-x86_64/shaders/hyperspace_tunnel.vert.spv \
     && test -f /build/package/openxwa-windows-x86_64/shaders/hyperspace_tunnel.frag.spv \
     && test -f /build/package/openxwa-windows-x86_64/resources/aeron/scene3d_defaults.yaml \
+    && test -f /build/package/openxwa-windows-x86_64/resources/aeron/networks/rtlightmap_hdr.tza \
+    && test -f /build/package/openxwa-windows-x86_64/resources/aeron/networks/texture_restore.tza \
     && test -f /build/package/openxwa-windows-x86_64/resources/remaster/config.yaml \
     && test -f /build/package/openxwa-windows-x86_64/resources/assets/fonts/menu.fnt \
     && test -f /build/package/openxwa-windows-x86_64/resources/assets/fonts/menu.ktx2 \
@@ -475,8 +479,8 @@ RUN mkdir -p /build/tools-input \
 # add-on. They link zstd's static library and the MinGW runtime statically
 # (aeron/tools/gltf_cook/CMakeLists.txt), while the game uses the DLLs. They
 # still load SDL, which aeron's libraries call, so the package puts SDL3.dll
-# next to them. Debug builds make no tools package, so they build nothing
-# here.
+# next to them. The cooker's BC6H encoder uses the ISPC kernel. Debug builds
+# make no tools package, so they build nothing here.
 FROM build-base AS cooker-build
 
 ARG XWA_BUILD_TYPE=Release
@@ -485,6 +489,7 @@ COPY --from=xwa-host-tools /opt/xwa-host /opt/xwa-host
 COPY --from=sdl-windows /opt/xwa-windows /opt/xwa-windows
 COPY --from=zstd-windows /opt/xwa-windows /opt/xwa-windows
 COPY --from=zstd-windows /deps/zstd/LICENSE /build/artifacts/zstd.txt
+COPY --from=ispc-kernel /opt/ispc-kernel /opt/ispc-kernel
 COPY cmake/toolchains/mingw-w64-x86_64.cmake /opt/xwa-toolchain.cmake
 COPY aeron /src/aeron
 
@@ -497,6 +502,7 @@ RUN if [ "${XWA_BUILD_TYPE}" != Release ]; then exit 0; fi \
         -DCMAKE_TOOLCHAIN_FILE=/opt/xwa-toolchain.cmake \
         -DAERON_FSR3_SHADERGEN_EXECUTABLE=/opt/xwa-host/bin/aeron_fsr3_shadergen \
         -DAERON_SHADERCROSS_EXECUTABLE=/opt/xwa-host/bin/shadercross \
+        -DAERON_ISPC_KERNEL_DIR=/opt/ispc-kernel \
         -DAERON_BUILD_TOOLS=ON \
         -DAERON_ENABLE_VIDEO=OFF \
         -DAERON_GLTF_COOK_STANDALONE=ON \
