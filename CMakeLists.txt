@@ -691,6 +691,7 @@ if(WIN32)
         "${CMAKE_CURRENT_BINARY_DIR}/xwa.rc"
         @ONLY)
     target_sources(xwa PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/xwa.rc")
+    aeron_enable_utf8_manifest(xwa)
 endif()
 
 if(XWA_BUILD_TOOLS)
