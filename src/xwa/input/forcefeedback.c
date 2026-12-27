@@ -1180,6 +1180,12 @@ void ForceFeedback_PlayImpactEffect(int directionDegrees, int impactMagnitude) {
 	eff.cAxes = 2;
 	eff.rgdwAxes = axes;
 	eff.rglDirection = dir;
+#ifdef XWA_MODERN
+	/* Some crashes give a negative magnitude, which the original turns into over an hour. */
+	if (impactMagnitude < 0) {
+		impactMagnitude = -impactMagnitude;
+	}
+#endif
 	eff.dwDuration = 244 * (int16_t)impactMagnitude;
 	if (eff.dwDuration < 1000000u) {
 		eff.dwDuration = 1000000;
