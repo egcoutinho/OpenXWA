@@ -263,7 +263,9 @@ at random. The game knows these voices, in any case:
 | `EMON` | `Wave/EMON.LST` |
 | `EMKAY` | `Wave/EMKAY.LST` |
 
-With another value, the game picks a voice itself. Pilot voices only play
+With another value, the game picks a voice itself. When the player's IFF is 1
+(Imperial), it picks from `Wave/ISP1.LST` to `Wave/ISP12.LST`, which the mod
+must include. Pilot voices only play
 for the flight groups in the same global unit as the player's flight group,
 and only when that global unit isn't 0. The `.TIE` file sets the global
 units. The player's options must have pilot voices on.

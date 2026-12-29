@@ -130,6 +130,7 @@ See [The mod folder](mod_folder.md#pilots).
 | The mod's own missions and mission lists | Implemented | | [Missions](missions.md#tie-missions) |
 | `[mission_tie]` | Implemented | Markings, side, pilot voice, values of single craft, craft names and mission settings. | [Missions](missions.md) |
 | Model swaps (`[Objects]`) | Partial | A swap of a model that has `[ExeCraftValues]` isn't converted. | [Missions](missions.md#model_swaps) |
+| Imperial wingman voices (`hook_wingmen_voices`) | Partial | The pilot voices `IP1` to `IP12` aren't supported. | [Missions](missions.md#pilot_voice) |
 | `[Resdata]` | Implemented | | [Missions](missions.md#resdata) |
 | `[Sounds]` | Implemented | | [Missions](missions.md#sounds) |
 | `[WarheadTypeCount]` | Implemented | | [Missions](missions.md#warheads) |

@@ -886,7 +886,12 @@ void fsfx_LoadMissionVoiceSfx(void) {
 							do {
 								strcpy(fileName, "wave\\");
 								if (g_players[g_localPlayer].iff == 1) {
+#ifdef XWA_MODERN
+									/* Give each wingman another voice, as XWAU does. */
+									sprintf(buffer, "ISP%d.LST", (uint16_t)voiceSearchIdx + 1);
+#else
 									strcpy(buffer, "ISP1.LST");
+#endif
 								} else {
 									int stopVoice;
 
@@ -932,7 +937,12 @@ void fsfx_LoadMissionVoiceSfx(void) {
 							do {
 								strcpy(fileName, "wave\\");
 								if (g_players[g_localPlayer].iff == 1) {
+#ifdef XWA_MODERN
+									/* Give each wingman another voice, as XWAU does. */
+									sprintf(buffer, "ISP%d.LST", (uint16_t)voiceSearchIdx + 1);
+#else
 									strcpy(buffer, "ISP1.LST");
+#endif
 								} else {
 									int stopVoice;
 
