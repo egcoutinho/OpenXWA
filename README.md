@@ -117,6 +117,7 @@ Useful shortcuts:
 |---|---|
 | `Ctrl`+`F5` | Switch between modern and classic graphics |
 | `Ctrl`+`Alt`+`M` | Release or recapture the mouse during flight |
+| `Alt`+`O` | Copy a screenshot of the window to the clipboard |
 
 ## Supported platforms
 

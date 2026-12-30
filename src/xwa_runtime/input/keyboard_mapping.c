@@ -48,6 +48,8 @@ XwaKeyboardShortcut XwaKeyboardMapping_Shortcut(AeronKeyChord source) {
 		return XWA_KEYBOARD_SHORTCUT_MOUSE_LOOK;
 	if (source.key == AERON_KEY_A + ('p' - 'a') && gui)
 		return XWA_KEYBOARD_SHORTCUT_HOST_PAUSE;
+	if (source.key == AERON_KEY_A + ('o' - 'a') && source.modifiers == AERON_KEY_MOD_ALT)
+		return XWA_KEYBOARD_SHORTCUT_SCREENSHOT;
 #if defined(__APPLE__)
 	if (source.key == AERON_KEY_A + ('f' - 'a') && gui && ctrl)
 		return XWA_KEYBOARD_SHORTCUT_FULLSCREEN;

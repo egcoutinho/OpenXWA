@@ -27,6 +27,7 @@ typedef enum XwaKeyboardShortcut {
 	XWA_KEYBOARD_SHORTCUT_MOUSE_LOOK, /* Ctrl+Alt+L: cockpit mouse look */
 	XWA_KEYBOARD_SHORTCUT_HOST_PAUSE, /* GUI+P */
 	XWA_KEYBOARD_SHORTCUT_FULLSCREEN, /* GUI+Ctrl+F on macOS, Alt+Return elsewhere */
+	XWA_KEYBOARD_SHORTCUT_SCREENSHOT, /* Alt+O: copy a screenshot to the clipboard */
 } XwaKeyboardShortcut;
 
 int XwaKeyboardMapping_Trigger(const AeronInputSnapshot* input, XwaKeyboardShortcut shortcut);

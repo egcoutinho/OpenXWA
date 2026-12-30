@@ -8,6 +8,7 @@
 #include "install_paths.h"
 #include "mod_list.h"
 #include "mod_update.h"
+#include "notice.h"
 #include "options/mods_page.h"
 #include "options/options_window.h"
 #include "options/updates_page.h"
@@ -647,6 +648,7 @@ int main(int argc, char** argv) {
 		Aeron_Shutdown();
 		return 1;
 	}
+	XwaNotice_Init(&app_ui.font);
 	{
 		const XwaModsPageSetup mods_setup = {
 			.game_data = selected_game_data,
@@ -832,6 +834,18 @@ int main(int argc, char** argv) {
 				XwaPort_ToggleMouseCapture();
 				toggled = 1;
 			}
+			/* Alt+O copies the next frame that the window shows to the clipboard,
+			 * and the result comes after that frame. The result of an earlier
+			 * screenshot is read first, so that its notice is hidden before the new
+			 * picture. */
+			const int screenshot = Aeron_TakeWindowScreenshotResult();
+			if (screenshot) {
+				XwaNotice_Show(screenshot > 0 ? "Screenshot copied" : "Screenshot failed");
+			}
+			if (host_shortcut_pressed(in, XWA_KEYBOARD_SHORTCUT_SCREENSHOT)) {
+				XwaNotice_Hide();
+				Aeron_RequestWindowScreenshot();
+			}
 			/* Host actions (actions.h): the keys and buttons bound to them, in
 			 * flight and in the menus. A key press also skips the game tick, so
 			 * the game doesn't read the key. Recentring makes the headset's
@@ -927,6 +941,9 @@ int main(int argc, char** argv) {
 			if (!window_opened) {
 				XwaOptionsWindow_Frame(in, (float)delta_us / 1000000.0f);
 			}
+			if (!XwaPort_OptionsWindowOpen()) {
+				XwaNotice_Frame();
+			}
 			if (XwaModsPage_TakeRestartRequest()) {
 				request_restart(&launch);
 			}
@@ -972,6 +989,7 @@ int main(int argc, char** argv) {
 	XwaUpdate_Shutdown(!Aeron_FatalErrorRequested());
 	XwaOptionsWindow_FlushForExit();
 	XwaOptionsWindow_Shutdown();
+	XwaNotice_Shutdown();
 	XwaAppUi_Shutdown(&app_ui);
 	XwaRemaster_Shutdown();
 	XwaPort_Shutdown();

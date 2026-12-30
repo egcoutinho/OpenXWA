@@ -578,6 +578,7 @@ set(XWA_APP_SOURCES
     src/xwa_app/controller_config.c
     src/xwa_app/host_config.c
     src/xwa_app/keyboard_config.c
+    src/xwa_app/notice.c
     src/xwa_app/options/bindings_editor.c
     src/xwa_app/options/controller_page.c
     src/xwa_app/options/keyboard_page.c
